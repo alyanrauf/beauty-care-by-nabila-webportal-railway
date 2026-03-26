@@ -21,13 +21,15 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({ settings, onClose }) => {
   const playbackQueueRef = useRef<Int16Array[]>([]);
   const isPlayingRef = useRef(false);
   const isBufferingRef = useRef(true);
-  const BUFFER_THRESHOLD = 3; // Lowered from 12 to 3 for better responsiveness
+  const BUFFER_THRESHOLD = 5; // Increased from 3 to 5 for better stability
   const activeSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const ringingToneRef = useRef<{ oscs: OscillatorNode[]; gain: GainNode } | null>(null);
   const greetingSentRef = useRef(false);
   const isProcessingQueueRef = useRef(false);
   const beepIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const firstAudioReceivedRef = useRef(false);
+  const nextPlaybackTimeRef = useRef<number>(0);
+  const scheduledSourcesRef = useRef<AudioBufferSourceNode[]>([]);
 
   useEffect(() => {
     startCall();
@@ -163,6 +165,13 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({ settings, onClose }) => {
           isPlayingRef.current = false;
           isBufferingRef.current = true;
           isProcessingQueueRef.current = false;
+          nextPlaybackTimeRef.current = 0;
+          
+          scheduledSourcesRef.current.forEach(source => {
+            try { source.stop(); } catch (e) {}
+          });
+          scheduledSourcesRef.current = [];
+          
           if (activeSourceRef.current) {
             try {
               activeSourceRef.current.stop();
@@ -248,7 +257,7 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({ settings, onClose }) => {
       const source = audioContextRef.current.createMediaStreamSource(stream);
       // Processor will run at 24000Hz (context rate)
       // Increased buffer size to 8192 for better stability
-      const processor = audioContextRef.current.createScriptProcessor(8192, 1, 1);
+      const processor = audioContextRef.current.createScriptProcessor(4096, 1, 1);
       processorRef.current = processor;
 
       processor.onaudioprocess = (e) => {
@@ -303,19 +312,17 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({ settings, onClose }) => {
   };
 
   const processPlaybackQueue = async () => {
-    if (isProcessingQueueRef.current || playbackQueueRef.current.length === 0 || !audioContextRef.current) {
-      // If queue is empty and we're not playing, set buffering back to true
-      if (playbackQueueRef.current.length === 0 && !isPlayingRef.current) {
-        isBufferingRef.current = true;
-      }
+    if (!audioContextRef.current || playbackQueueRef.current.length === 0) {
       return;
     }
 
+    // If we are currently playing and the queue is not empty, we just let the existing loop handle it
+    // or if we are already processing.
+    if (isProcessingQueueRef.current) return;
     isProcessingQueueRef.current = true;
 
     try {
       while (playbackQueueRef.current.length > 0 && audioContextRef.current) {
-        isPlayingRef.current = true;
         const pcm = playbackQueueRef.current.shift()!;
         
         const float32 = new Float32Array(pcm.length);
@@ -327,29 +334,44 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({ settings, onClose }) => {
         buffer.getChannelData(0).set(float32);
 
         const source = audioContextRef.current.createBufferSource();
-        activeSourceRef.current = source;
         source.buffer = buffer;
         source.connect(audioContextRef.current.destination);
         
-        await new Promise<void>((resolve) => {
-          source.onended = () => {
-            if (activeSourceRef.current === source) {
-              activeSourceRef.current = null;
-            }
-            resolve();
-          };
-          source.start();
-        });
+        // Calculate start time
+        const now = audioContextRef.current.currentTime;
+        let startTime = nextPlaybackTimeRef.current;
+        
+        // If we've fallen behind or just starting, reset start time to 'now' plus a small lookahead
+        if (startTime < now) {
+          startTime = now + 0.05; // 50ms lookahead for initial buffer
+        }
+        
+        source.start(startTime);
+        scheduledSourcesRef.current.push(source);
+        
+        // Cleanup when ended
+        source.onended = () => {
+          scheduledSourcesRef.current = scheduledSourcesRef.current.filter(s => s !== source);
+          if (scheduledSourcesRef.current.length === 0) {
+            isPlayingRef.current = false;
+          }
+        };
+
+        // Update next playback time
+        nextPlaybackTimeRef.current = startTime + buffer.duration;
+        isPlayingRef.current = true;
+        
+        // Small yield to prevent blocking the main thread if the queue is large
+        if (playbackQueueRef.current.length > 10) {
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }
       }
     } catch (e) {
       console.error("Error in playback queue:", e);
     } finally {
-      isPlayingRef.current = false;
       isProcessingQueueRef.current = false;
-      // Check if more data arrived while we were playing
-      if (playbackQueueRef.current.length > 0) {
-        processPlaybackQueue();
-      } else {
+      // If queue is empty, we'll need to buffer again next time
+      if (playbackQueueRef.current.length === 0) {
         isBufferingRef.current = true;
       }
     }
